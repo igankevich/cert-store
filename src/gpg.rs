@@ -85,6 +85,7 @@ pub fn encrypt(
     let mut command = Command::new("gpg");
     command.stdin(Stdio::piped());
     command.arg("--quiet");
+    command.arg("--yes");
     command.arg("--encrypt");
     command.arg("--output");
     command.arg(output_file.as_ref());

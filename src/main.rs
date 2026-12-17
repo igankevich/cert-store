@@ -12,6 +12,8 @@ use std::time::Duration;
 use anyhow::anyhow;
 use clap::Parser;
 use clap::Subcommand;
+use x509_parser::oid_registry;
+use x509_parser::pem::parse_x509_pem;
 use zeroizing_alloc::ZeroAlloc;
 
 mod cert;
@@ -53,12 +55,67 @@ enum CertificateKind {
     Server,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy)]
+pub enum SignatureAlgorithm {
+    /// ECDSA signing using the P-256 curves and SHA-256 hashing as per RFC 5758.
+    EcdsaP256Sha256,
+    /// ECDSA signing using the P-384 curves and SHA-384 hashing as per RFC 5758.
+    EcdsaP384Sha384,
+    /// ECDSA signing using the P-521 curves and SHA-256 hashing as per RFC 5758.
+    EcdsaP521Sha256,
+    /// ECDSA signing using the P-521 curves and SHA-384 hashing as per RFC 5758.
+    EcdsaP521Sha384,
+    /// ECDSA signing using the P-521 curves and SHA-512 hashing as per RFC 5758.
+    EcdsaP521Sha512,
+    /// ED25519 curve signing as per RFC 8410.
+    Ed25519,
+    /// ML-DSA-44 signing.
+    MlDsa44,
+    /// ML-DSA-65 signing.
+    MlDsa65,
+    /// ML-DSA-87 signing.
+    MlDsa87,
+    /// RSA signing with PKCS#1 1.5 padding and SHA-256 hashing as per RFC 4055.
+    RsaSha256,
+    /// RSA signing with PKCS#1 1.5 padding and SHA-384 hashing as per RFC 4055.
+    RsaSha384,
+    /// RSA signing with PKCS#1 1.5 padding and SHA-512 hashing as per RFC 4055.
+    RsaSha512,
+}
+
+impl From<SignatureAlgorithm> for &'static rcgen::SignatureAlgorithm {
+    fn from(other: SignatureAlgorithm) -> Self {
+        match other {
+            SignatureAlgorithm::EcdsaP256Sha256 => &rcgen::PKCS_ECDSA_P256_SHA256,
+            SignatureAlgorithm::EcdsaP384Sha384 => &rcgen::PKCS_ECDSA_P384_SHA384,
+            SignatureAlgorithm::EcdsaP521Sha256 => &rcgen::PKCS_ECDSA_P521_SHA256,
+            SignatureAlgorithm::EcdsaP521Sha384 => &rcgen::PKCS_ECDSA_P521_SHA384,
+            SignatureAlgorithm::EcdsaP521Sha512 => &rcgen::PKCS_ECDSA_P521_SHA512,
+            SignatureAlgorithm::Ed25519 => &rcgen::PKCS_ED25519,
+            SignatureAlgorithm::MlDsa44 => &rcgen::PKCS_ML_DSA_44,
+            SignatureAlgorithm::MlDsa65 => &rcgen::PKCS_ML_DSA_65,
+            SignatureAlgorithm::MlDsa87 => &rcgen::PKCS_ML_DSA_87,
+            SignatureAlgorithm::RsaSha256 => &rcgen::PKCS_RSA_SHA256,
+            SignatureAlgorithm::RsaSha384 => &rcgen::PKCS_RSA_SHA384,
+            SignatureAlgorithm::RsaSha512 => &rcgen::PKCS_RSA_SHA512,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum CliCommand {
     /// Initialize certificate store.
     ///
     /// You can override store directory with `CERT_STORE_DIR` environment variable.
     Init {
+        /// Signature algorithm.
+        #[clap(
+            short = 's',
+            long = "signature-algorithm",
+            default_value = "ecdsa-p384-sha384"
+        )]
+        signature_algorithm: SignatureAlgorithm,
+
         /// Expiration period of the root certificate in days.
         ///
         /// Default period is 10 years.
@@ -69,8 +126,16 @@ enum CliCommand {
     /// Generate key pair and leaf/root certificate.
     Insert {
         /// Certificate type.
-        #[clap(action, short = 't', long = "type")]
+        #[clap(short = 't', long = "type")]
         kind: CertificateKind,
+
+        /// Signature algorithm.
+        #[clap(
+            short = 's',
+            long = "signature-algorithm",
+            default_value = "ecdsa-p384-sha384"
+        )]
+        signature_algorithm: SignatureAlgorithm,
 
         /// Expiration period in days.
         ///
@@ -98,7 +163,11 @@ enum CliCommand {
     },
 
     /// List all certificates in the store.
-    List,
+    List {
+        /// Print certificate fields.
+        #[clap(short = 'l', long = "long")]
+        long: bool,
+    },
 
     /// Decrypt and print key from the store.
     ShowKey {
@@ -115,6 +184,10 @@ enum CliCommand {
         /// Copy to clipboard instead of printing to stdout.
         #[clap(short = 'c', long = "clip")]
         clip: bool,
+
+        /// Print certificate fields.
+        #[clap(short = 'l', long = "long", conflicts_with = "clip")]
+        long: bool,
 
         /// Common name.
         name: String,
@@ -146,7 +219,10 @@ enum CliCommand {
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     match args.command {
-        CliCommand::Init { expires_in } => {
+        CliCommand::Init {
+            signature_algorithm,
+            expires_in,
+        } => {
             let store_dir = cert_store_dir();
             eprintln!("Creating store directory {}", store_dir.display());
             fs::create_dir_all(&store_dir)?;
@@ -154,10 +230,16 @@ fn main() -> anyhow::Result<()> {
             gpg::init_recipients(&store_dir)?;
             let cn = root_common_name();
             let config = CertificateConfig::Root { cn };
-            cert::generate(&store_dir, config, expires_in.unwrap_or(TEN_YEARS))?;
+            cert::generate(
+                &store_dir,
+                config,
+                signature_algorithm,
+                expires_in.unwrap_or(TEN_YEARS),
+            )?;
         }
         CliCommand::Insert {
             kind,
+            signature_algorithm,
             expires_in,
             mut names,
             parent_common_name,
@@ -199,7 +281,7 @@ fn main() -> anyhow::Result<()> {
                     CertificateKind::Server => ONE_YEAR,
                 },
             };
-            cert::generate(&store_dir, config, expires_in)?;
+            cert::generate(&store_dir, config, signature_algorithm, expires_in)?;
         }
         CliCommand::Remove { names } => {
             let store_dir = cert_store_dir();
@@ -209,8 +291,8 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        CliCommand::List => {
-            cert::list(cert_store_dir())?;
+        CliCommand::List { long } => {
+            cert::list(cert_store_dir(), long)?;
         }
         CliCommand::ShowKey { clip, name } => {
             let store_dir = cert_store_dir();
@@ -222,12 +304,42 @@ fn main() -> anyhow::Result<()> {
                 print!("{key_pem}");
             }
         }
-        CliCommand::ShowCert { clip, name } => {
+        CliCommand::ShowCert { clip, long, name } => {
             let store_dir = cert_store_dir();
             let cn_dir = store_dir.join(&name);
             let cert_pem = fs::read_to_string(cn_dir.join(CERT_PEM))?;
             if clip {
                 copy_to_clipboard(cert_pem.as_bytes())?;
+            } else if long {
+                let (_, data) = parse_x509_pem(cert_pem.as_bytes())?;
+                let cert = data.parse_x509()?;
+                let sig_alg_oid = &cert.signature_algorithm.algorithm;
+                let registry = oid_registry::OidRegistry::default().with_crypto();
+                let signature_algorithm = registry
+                    .get(sig_alg_oid)
+                    .map(|entry| entry.sn())
+                    .unwrap_or("UNKNOWN");
+                println!("Subject: {}", cert.subject());
+                if let Some(names) = cert.subject_alternative_name()?
+                    && !names.value.general_names.is_empty()
+                {
+                    print!("Alternative names: ");
+                    for (i, name) in names.value.general_names.iter().enumerate() {
+                        print!("{name}");
+                        if i != 0 {
+                            print!(", ");
+                        }
+                    }
+                    println!();
+                }
+                println!("Issuer: {}", cert.issuer());
+                println!("Signature algorithm: {signature_algorithm}");
+                println!("Valid from: {}", cert.validity().not_before);
+                println!("Valid until: {}", cert.validity().not_after);
+                println!("Root: {}", cert.is_ca());
+                if let Some(key_usage) = cert.key_usage()? {
+                    println!("Key usage: {}", key_usage.value);
+                }
             } else {
                 print!("{cert_pem}");
             }

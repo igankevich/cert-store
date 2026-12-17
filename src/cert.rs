@@ -14,9 +14,11 @@ use rcgen::Issuer;
 use rcgen::KeyIdMethod;
 use rcgen::KeyPair;
 use rcgen::KeyUsagePurpose;
-use rcgen::PKCS_ECDSA_P256_SHA256;
 use rcgen::SanType;
+use x509_parser::oid_registry;
+use x509_parser::pem::parse_x509_pem;
 
+use crate::SignatureAlgorithm;
 use crate::git;
 use crate::gpg;
 
@@ -113,11 +115,13 @@ impl CertificateConfig {
 pub fn generate(
     store_dir: impl AsRef<Path>,
     config: CertificateConfig,
+    signature_algorithm: SignatureAlgorithm,
     expires_in: Duration,
 ) -> anyhow::Result<()> {
+    let signature_algorithm = signature_algorithm.into();
     let kind = config.kind();
     let store_dir = store_dir.as_ref();
-    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let key_pair = KeyPair::generate_for(signature_algorithm)?;
     let (params, cn) = new_certificate_params(&config, expires_in)?;
     let certificate = match &config {
         CertificateConfig::Root { .. } => params.self_signed(&key_pair)?,
@@ -134,14 +138,30 @@ pub fn generate(
     let cn_dir = store_dir.join(&cn);
     let cert_pem_file = cn_dir.join(CERT_PEM);
     let key_pem_gpg_file = cn_dir.join(KEY_PEM_GPG);
-    if cert_pem_file.exists() {
-        return Err(anyhow!("File already exists: {}", cert_pem_file.display()));
-    }
-    if key_pem_gpg_file.exists() {
-        return Err(anyhow!(
-            "File already exists: {}",
-            key_pem_gpg_file.display()
-        ));
+    let existing_file = if cert_pem_file.exists() {
+        Some(cert_pem_file.as_path())
+    } else if key_pem_gpg_file.exists() {
+        Some(key_pem_gpg_file.as_path())
+    } else {
+        None
+    };
+    if let Some(existing_file) = existing_file {
+        println!("File already exists: {}", existing_file.display());
+        let overwrite = loop {
+            println!("Overwrite? [y/N]");
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            answer = answer.trim().to_lowercase();
+            if answer == "y" {
+                break true;
+            }
+            if answer == "n" {
+                break false;
+            }
+        };
+        if !overwrite {
+            return Err(anyhow!("Not overwriting {}", existing_file.display()));
+        }
     }
     fs::create_dir_all(&cn_dir)?;
     fs::write(&cert_pem_file, certificate.pem())?;
@@ -176,8 +196,9 @@ pub fn remove(store_dir: impl AsRef<Path>, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn list(store_dir: impl AsRef<Path>) -> anyhow::Result<()> {
+pub fn list(store_dir: impl AsRef<Path>, long: bool) -> anyhow::Result<()> {
     let store_dir = store_dir.as_ref();
+    let registry = long.then(|| oid_registry::OidRegistry::default().with_crypto());
     for entry in fs::read_dir(store_dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -188,7 +209,19 @@ pub fn list(store_dir: impl AsRef<Path>) -> anyhow::Result<()> {
         let key_pem_gpg_file = cn_dir.join(KEY_PEM_GPG);
         if cert_pem_file.exists() && key_pem_gpg_file.exists() {
             let cn = cn_dir.file_name().expect("File name exists").display();
-            println!("{cn}");
+            print!("{cn}");
+            if let Some(ref registry) = registry {
+                let cert_pem = fs::read_to_string(cn_dir.join(CERT_PEM))?;
+                let (_, data) = parse_x509_pem(cert_pem.as_bytes())?;
+                let cert = data.parse_x509()?;
+                let sig_alg_oid = &cert.signature_algorithm.algorithm;
+                let signature_algorithm = registry
+                    .get(sig_alg_oid)
+                    .map(|entry| entry.sn())
+                    .unwrap_or("UNKNOWN");
+                print!(" {}", signature_algorithm);
+            }
+            println!()
         }
     }
     Ok(())
